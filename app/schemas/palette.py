@@ -3,6 +3,7 @@ from datetime import datetime
 from sqlmodel import Field, SQLModel
 from pydantic import field_validator
 import re
+from typing import Literal
 
 
 class PaletteColorSave(SQLModel):
@@ -61,6 +62,8 @@ class PaletteSave(SQLModel):
 
 
 class PaletteUpdate(SQLModel):
+    project_id: int | None = None
+    transfer_mode: Literal["move", "copy"] = "move"
     title: str | None = Field(default=None, max_length=50)
     description: str | None = Field(default=None, max_length=500)
     folder_id: int | None = Field(default=None)

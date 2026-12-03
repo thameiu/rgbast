@@ -148,14 +148,19 @@ class ProjectContentService:
         if strategy not in ("make_public", "delete"):
             raise HTTPException(422, "Invalid palette removal strategy.")
         if strategy == "delete":
-            if palette.user_id != user_id:
-                raise HTTPException(403, "Only the palette creator can delete this palette.")
             ProjectContentService.delete_palette_data(palette, session)
             session.commit()
             return {"palette_id": palette_id, "deleted": True}
+        if palette.user_id != user_id:
+            raise HTTPException(403, "Only the palette creator can make this palette public.")
         title = data.title or palette.title
-        PaletteService._ensure_palette_unique(palette.user_id, None, title, session)
-        palette.project_id, palette.folder_id, palette.title = None, None, title
+        folder_id = data.folder_id
+        PaletteService._assert_palette_name(title)
+        PaletteService._assert_folder_owner(folder_id, user_id, session)
+        PaletteService._ensure_palette_unique(user_id, folder_id, title, session)
+        user = PaletteService._get_user(user_id, session)
+        PaletteService._assert_path_length(user.username, PaletteService._get_folder_path(folder_id, session), title)
+        palette.project_id, palette.folder_id, palette.title = None, folder_id, title
         session.add(palette)
         session.commit()
         session.refresh(palette)
@@ -181,8 +186,8 @@ class ProjectContentService:
                     ordered.append(folder.id)
         palettes = list(session.exec(select(Palette).where(Palette.project_id == project_id, Palette.folder_id.in_(ids))).all())
         if strategy == "delete":
-            if any(p.user_id != user_id for p in palettes):
-                raise HTTPException(403, "Only palette creators can delete palettes. Move them to project root instead.")
+            if palettes:
+                ProjectService.require(project_id, user_id, session, "remove_palettes")
             for palette in palettes:
                 ProjectContentService.delete_palette_data(palette, session)
         else:

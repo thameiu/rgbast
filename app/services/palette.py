@@ -16,7 +16,7 @@ from app.models.palette import (
 from app.models.user import User
 from app.models.project import Project
 from app.services.project import ProjectService
-from app.schemas.palette import PaletteCreate, PaletteSnapshotSave, PaletteUpdate
+from app.schemas.palette import PaletteCreate, PaletteSnapshotSave, PaletteUpdate, PaletteColorSave
 from app.services.color import ColorService
 from app.utils.lexicographic_ranker import LexicographicRanker
 from app.utils.palette_diff import diff_colors
@@ -632,7 +632,7 @@ class PaletteService:
             ],
         }
 
-    # Update palette title/description/folder assignment.
+    # Update metadata and optionally move or clone a palette into another space.
     def update_palette(
         palette_id: int,
         updateSchema: PaletteUpdate,
@@ -653,15 +653,44 @@ class PaletteService:
             else palette.folder_id
         )
 
-        PaletteService._assert_palette_name(next_title)
-        PaletteService._assert_folder_owner(next_folder_id, user_id, session, palette.project_id)
-        PaletteService._ensure_palette_unique(
-            user_id, next_folder_id, next_title, session, ignore_palette_id=palette.id, project_id=palette.project_id
+        # Omitted project_id keeps the current space; explicit null targets personal space.
+        next_project_id = (
+            updateSchema.project_id
+            if "project_id" in updateSchema.model_fields_set
+            else palette.project_id
         )
-
-        user = PaletteService._get_user(user_id, session)
+        changing_space = next_project_id != palette.project_id
+        if changing_space:
+            if next_project_id is not None:
+                ProjectService.require(next_project_id, user_id, session, "add_palettes", lock=True)
+            elif updateSchema.transfer_mode == "move" and palette.user_id != user_id:
+                raise PermissionError("Only the palette creator can move it to personal space.")
+            if updateSchema.transfer_mode == "move" and palette.project_id is not None:
+                ProjectService.require(palette.project_id, user_id, session, "remove_palettes", lock=True)
+            if "folder_id" not in updateSchema.model_fields_set:
+                next_folder_id = None
+        PaletteService._assert_palette_name(next_title)
+        PaletteService._assert_folder_owner(next_folder_id, user_id, session, next_project_id)
+        if changing_space and updateSchema.transfer_mode == "copy":
+            _, colors = PaletteService.get_latest_palette_snapshot(palette.id, session)
+            return PaletteService.create_palette(
+                PaletteCreate(
+                    title=next_title,
+                    description=next_description or "",
+                    project_id=next_project_id,
+                    folder_id=next_folder_id,
+                    palette_colors=[PaletteColorSave(hex=c.hex, label=c.label) for c in colors],
+                ),
+                user_id,
+                session,
+            )
+        PaletteService._ensure_palette_unique(
+            palette.user_id, next_folder_id, next_title, session, ignore_palette_id=palette.id, project_id=next_project_id
+        )
+        user = PaletteService._get_user(palette.user_id, session)
         folder_path = PaletteService._get_folder_path(next_folder_id, session)
-        PaletteService._assert_path_length(user.username, folder_path, next_title, palette.project_id, session)
+        PaletteService._assert_path_length(user.username, folder_path, next_title, next_project_id, session)
+        palette.project_id = next_project_id
 
         palette.title = next_title
         palette.description = next_description
@@ -966,7 +995,11 @@ class PaletteService:
         session: SessionDep,
     ):
         palette = PaletteService.get_palette(palette_id, session, user_id)
-        if not palette or palette.user_id != user_id:
+        if not palette:
+            raise ValueError("Palette not found.")
+        if palette.project_id is not None:
+            ProjectService.require(palette.project_id, user_id, session, "remove_palettes", lock=True)
+        elif palette.user_id != user_id:
             raise PermissionError("Only the palette creator can delete this palette.")
 
         branch_ids = session.exec(

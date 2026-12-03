@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlmodel import delete, select
 
 from app.core.database import SessionDep
@@ -13,7 +13,7 @@ from app.services.project_content import ProjectContentService as Content
 from app.services.palette import PaletteService
 from app.schemas.palette import PaletteCreate, PaletteUpdate, PaletteHistoryGraphResponse
 from app.schemas.folder import FolderCreate, FolderUpdate
-from typing import Literal
+from typing import Annotated, Literal
 
 router = APIRouter()
 
@@ -149,8 +149,10 @@ def import_project_palette(project_id: int, palette_id: int, data: PaletteUpdate
 
 @router.delete("/projects/{project_id}/palettes/{palette_id}")
 def remove_project_palette(project_id: int, palette_id: int, session: SessionDep, user=Depends(verify_token),
-                           strategy: Literal['make_public', 'delete'] = 'make_public'):
-    return content_result(Content.remove_palette, project_id, palette_id, user.id, PaletteUpdate(), session, strategy)
+                           strategy: Literal['make_public', 'delete'] = 'make_public',
+                           folder_id: Annotated[int | None, Query(gt=0)] = None):
+    return content_result(Content.remove_palette, project_id, palette_id, user.id,
+                          PaletteUpdate(folder_id=folder_id), session, strategy)
 
 
 @router.get("/projects/by-path/{username}/{slug}/palette-history", response_model=PaletteHistoryGraphResponse)

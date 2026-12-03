@@ -4,7 +4,7 @@ import unittest
 import tests.test_projects as project_tests
 from app.api.projects import remove
 from app.models.folder import Folder
-from app.models.palette import Palette, Palette_Snapshot
+from app.models.palette import Palette, Palette_Snapshot, Palette_Branch
 from app.models.project import ProjectAccess
 from app.schemas.folder import FolderCreate, FolderUpdate
 from app.schemas.palette import PaletteCreate, PaletteColorSave, PaletteUpdate, PaletteSnapshotSave
@@ -143,8 +143,7 @@ class ProjectContentTests(unittest.TestCase):
         saved, changes = PaletteService.save_palette(palette.id, PaletteSnapshotSave(
             parent_snapshot_id=base.id, palette_colors=[PaletteColorSave(hex='AABBCC', label='Edited')]), self.member.id, self.session)
         self.assertEqual(PaletteService.get_diff_counts(saved.id, self.session), (0, 0, 1))
-        with self.assertRaises(PermissionError):
-            PaletteService.delete_palette(palette.id, self.member.id, self.session)
+        self.assert_status(403, PaletteService.delete_palette, palette.id, self.member.id, self.session)
         self.assert_status(403, Content.create_folder, project['id'], self.member.id, FolderCreate(name='No'), self.session)
 
     def test_folders_cycle_rename_and_move_root(self):
@@ -170,6 +169,104 @@ class ProjectContentTests(unittest.TestCase):
         self.assertIsNone(removed.project_id)
         self.assertIsNotNone(self.session.get(Palette_Snapshot, snapshot.id))
 
+    def test_edit_and_move_palette_preserves_all_history(self):
+        project = self.project()
+        folder = Content.create_folder(project['id'], self.owner.id, FolderCreate(name='Destination'), self.session)
+        palette = self.create_palette()
+        original, _ = PaletteService.get_latest_palette_snapshot(palette.id, self.session)
+        branch, _ = PaletteService.save_palette(palette.id, PaletteSnapshotSave(
+            parent_snapshot_id=original.id, create_branch=True, branch_title='Experiment',
+            palette_colors=[PaletteColorSave(hex='112233', label='Branch')]), self.owner.id, self.session)
+        updated = PaletteService.update_palette(palette.id, PaletteUpdate(
+            title='Renamed', description='Updated description', project_id=project['id'],
+            folder_id=folder.id, transfer_mode='move'), self.owner.id, self.session)
+        self.assertEqual(updated.id, palette.id)
+        self.assertEqual((updated.title, updated.description, updated.folder_id, updated.project_id),
+                         ('Renamed', 'Updated description', folder.id, project['id']))
+        self.assertEqual(self.session.get(Palette_Snapshot, branch.id).parent_snapshot_id, original.id)
+        self.assertEqual(self.session.get(Palette_Branch, branch.branch_id).palette_id, palette.id)
+        _, colors = PaletteService.get_latest_palette_snapshot(palette.id, self.session, branch_id=branch.branch_id)
+        self.assertEqual([(color.hex, color.label) for color in colors], [('112233', 'Branch')])
+        # Omitted project_id must retain the current space on ordinary metadata edits.
+        updated = PaletteService.update_palette(palette.id, PaletteUpdate(title='Again'), self.owner.id, self.session)
+        self.assertEqual(updated.project_id, project['id'])
+
+    def test_edit_and_clone_palette_does_not_change_source(self):
+        project = self.project()
+        palette = self.create_palette()
+        original, _ = PaletteService.get_latest_palette_snapshot(palette.id, self.session)
+        latest, _ = PaletteService.save_palette(palette.id, PaletteSnapshotSave(
+            parent_snapshot_id=original.id, palette_colors=[PaletteColorSave(hex='112233', label='Latest')]), self.owner.id, self.session)
+        PaletteService.save_palette(palette.id, PaletteSnapshotSave(
+            parent_snapshot_id=latest.id, create_branch=True, branch_title='Experiment',
+            palette_colors=[PaletteColorSave(hex='445566')]), self.owner.id, self.session)
+        cloned = PaletteService.update_palette(palette.id, PaletteUpdate(
+            title='Clone', description='Cloned description', project_id=project['id'], transfer_mode='copy'),
+            self.owner.id, self.session)
+        self.assertNotEqual(cloned.id, palette.id)
+        self.assertEqual((cloned.project_id, cloned.title, cloned.description), (project['id'], 'Clone', 'Cloned description'))
+        self.assertEqual((palette.project_id, palette.title, palette.description), (None, 'Palette', 'Description'))
+        snapshots = self.session.exec(select(Palette_Snapshot).where(Palette_Snapshot.palette_id == cloned.id)).all()
+        self.assertEqual(len(snapshots), 1)
+        self.assertIsNone(snapshots[0].parent_snapshot_id)
+        _, colors = PaletteService.get_latest_palette_snapshot(cloned.id, self.session)
+        self.assertEqual([(color.hex, color.label) for color in colors], [('112233', 'Latest')])
+
+    def test_move_between_projects_then_back_to_personal(self):
+        source, destination = self.project(), self.project()
+        source_folder = Content.create_folder(source['id'], self.owner.id, FolderCreate(name='Source'), self.session)
+        palette = self.create_palette(source['id'], source_folder.id)
+        snapshot, _ = PaletteService.get_latest_palette_snapshot(palette.id, self.session)
+        updated = PaletteService.update_palette(palette.id, PaletteUpdate(project_id=destination['id']), self.owner.id, self.session)
+        self.assertEqual(updated.project_id, destination['id'])
+        self.assertIsNone(updated.folder_id)
+        personal_folder = FolderService.create_folder(FolderCreate(name='Personal'), self.owner.id, self.session)
+        updated = PaletteService.update_palette(palette.id, PaletteUpdate(project_id=None, folder_id=personal_folder.id), self.owner.id, self.session)
+        self.assertIsNone(updated.project_id)
+        self.assertEqual(updated.folder_id, personal_folder.id)
+        self.assertIsNotNone(self.session.get(Palette_Snapshot, snapshot.id))
+
+    def test_transfer_requires_destination_add_and_source_remove_permissions(self):
+        source = self.project()
+        destination = project_tests.Service.create(project_tests.ProjectCreate(title='Target'), self.other.id, self.session)
+        palette = self.create_palette(source['id'])
+        self.grant(source['id'], 'read', 'edit_palettes')
+        self.grant(destination['id'], 'read')
+        payload = PaletteUpdate(project_id=destination['id'])
+        self.assert_status(403, PaletteService.update_palette, palette.id, payload, self.member.id, self.session)
+        self.grant(destination['id'], 'add_palettes')
+        self.assert_status(403, PaletteService.update_palette, palette.id, payload, self.member.id, self.session)
+        # Cloning does not require the right to remove content from the source.
+        clone = PaletteService.update_palette(palette.id, PaletteUpdate(title='Copy', project_id=destination['id'], transfer_mode='copy'), self.member.id, self.session)
+        self.assertNotEqual(clone.id, palette.id)
+        self.assertEqual(palette.project_id, source['id'])
+        self.grant(source['id'], 'remove_palettes')
+        PaletteService.update_palette(palette.id, payload, self.member.id, self.session)
+        self.assertEqual(palette.project_id, destination['id'])
+
+    def test_project_editor_can_clone_but_not_take_another_creators_palette(self):
+        project = self.project()
+        palette = self.create_palette(project['id'])
+        self.grant(project['id'], 'read', 'edit_palettes', 'remove_palettes')
+        with self.assertRaises(PermissionError):
+            PaletteService.update_palette(palette.id, PaletteUpdate(project_id=None), self.member.id, self.session)
+        clone = PaletteService.update_palette(palette.id, PaletteUpdate(project_id=None, transfer_mode='copy'), self.member.id, self.session)
+        self.assertEqual(clone.user_id, self.member.id)
+        self.assertIsNone(clone.project_id)
+        self.assertEqual(palette.project_id, project['id'])
+
+    def test_failed_transfer_leaves_source_metadata_and_location_unchanged(self):
+        project = self.project()
+        palette = self.create_palette()
+        self.create_palette(project['id'], title='Taken')
+        with self.assertRaises(ValueError):
+            PaletteService.update_palette(palette.id, PaletteUpdate(title='Taken', description='Bad', project_id=project['id']), self.owner.id, self.session)
+        self.assertEqual((palette.title, palette.description, palette.project_id), ('Palette', 'Description', None))
+        personal_folder = FolderService.create_folder(FolderCreate(name='Personal'), self.owner.id, self.session)
+        with self.assertRaises(ValueError):
+            PaletteService.update_palette(palette.id, PaletteUpdate(title='Changed', project_id=project['id'], folder_id=personal_folder.id), self.owner.id, self.session)
+        self.assertEqual((palette.title, palette.project_id), ('Palette', None))
+
     def test_remove_project_palette_delete_strategy(self):
         from app.api.projects import remove_project_palette
         project = self.project()
@@ -181,13 +278,128 @@ class ProjectContentTests(unittest.TestCase):
         self.assertIsNone(self.session.get(Palette, palette_id))
         self.assertEqual(self.session.exec(select(Palette_Snapshot).where(Palette_Snapshot.palette_id == palette_id)).all(), [])
 
-    def test_remove_project_palette_requires_creator_for_deletion(self):
+    def test_remove_project_palette_allows_authorized_non_creator_deletion(self):
+        from app.api.projects import remove_project_palette
+        project = self.project()
+        palette = self.create_palette(project['id'])
+        palette_id = palette.id
+        self.grant(project['id'], 'read', 'remove_palettes')
+        result = remove_project_palette(project['id'], palette_id, self.session, self.member, strategy='delete')
+        self.assertEqual(result, {'palette_id': palette_id, 'deleted': True})
+        self.assertIsNone(self.session.get(Palette, palette_id))
+        self.assertEqual(self.session.exec(select(Palette_Snapshot).where(Palette_Snapshot.palette_id == palette_id)).all(), [])
+
+    def test_admin_can_delete_another_members_palette_via_legacy_endpoint(self):
+        from app.models.project import PERMISSIONS
+        project = self.project()
+        palette = self.create_palette(project['id'])
+        palette_id = palette.id
+        self.grant(project['id'], *PERMISSIONS)
+        result = PaletteService.delete_palette(palette_id, self.member.id, self.session)
+        self.assertEqual(result['palette_id'], palette_id)
+        self.assertEqual(result['deleted_snapshots'], 1)
+        self.assertIsNone(self.session.get(Palette, palette_id))
+
+    def test_project_creator_can_delete_a_members_palette_but_cannot_publish_it(self):
+        project = self.project()
+        self.grant(project['id'], 'read', 'add_palettes')
+        palette = self.create_palette(project['id'], user=self.member.id)
+        palette_id = palette.id
+        self.assert_status(403, Content.remove_palette, project['id'], palette_id, self.owner.id,
+                           PaletteUpdate(), self.session, 'make_public')
+        Content.remove_palette(project['id'], palette_id, self.owner.id, PaletteUpdate(), self.session, 'delete')
+        self.assertIsNone(self.session.get(Palette, palette_id))
+
+    def test_admin_rights_do_not_allow_deleting_another_personal_palette(self):
+        from app.models.project import PERMISSIONS
+        project = self.project()
+        self.grant(project['id'], *PERMISSIONS)
+        personal = self.create_palette()
+        with self.assertRaises(PermissionError):
+            PaletteService.delete_palette(personal.id, self.member.id, self.session)
+        self.assertIsNotNone(self.session.get(Palette, personal.id))
+
+    def test_palette_creator_still_needs_project_removal_permission(self):
+        project = self.project()
+        self.grant(project['id'], 'read', 'add_palettes')
+        palette = self.create_palette(project['id'], user=self.member.id)
+        self.assert_status(403, Content.remove_palette, project['id'], palette.id, self.member.id,
+                           PaletteUpdate(), self.session, 'delete')
+        self.assert_status(403, PaletteService.delete_palette, palette.id, self.member.id, self.session)
+        self.assertIsNotNone(self.session.get(Palette, palette.id))
+
+    def test_folder_palette_deletion_checks_removal_permission_not_authorship(self):
+        project = self.project()
+        folder = Content.create_folder(project['id'], self.owner.id, FolderCreate(name='Folder'), self.session)
+        palette = self.create_palette(project['id'], folder.id)
+        palette_id = palette.id
+        self.grant(project['id'], 'read', 'manage_folders')
+        self.assert_status(403, Content.delete_folder, project['id'], folder.id, self.member.id, 'delete', self.session)
+        self.assertIsNotNone(self.session.get(Palette, palette_id))
+        self.grant(project['id'], 'remove_palettes')
+        Content.delete_folder(project['id'], folder.id, self.member.id, 'delete', self.session)
+        self.assertIsNone(self.session.get(Palette, palette_id))
+
+    def test_make_public_requires_palette_creator_even_with_remove_permission(self):
+        from app.api.projects import remove_project_palette
         project = self.project()
         palette = self.create_palette(project['id'])
         self.grant(project['id'], 'read', 'remove_palettes')
-        self.assert_status(403, Content.remove_palette, project['id'], palette.id, self.member.id,
-                           PaletteUpdate(), self.session, 'delete')
-        self.assertEqual(self.session.get(Palette, palette.id).project_id, project['id'])
+        self.assert_status(403, remove_project_palette, project['id'], palette.id, self.session, self.member)
+        self.assertEqual(palette.project_id, project['id'])
+        # A project creator cannot publish a palette created by another member either.
+        self.grant(project['id'], 'add_palettes')
+        other_palette = self.create_palette(project['id'], title='MembersPalette', user=self.member.id)
+        self.assert_status(403, remove_project_palette, project['id'], other_palette.id, self.session, self.owner)
+        self.assertEqual(other_palette.project_id, project['id'])
+
+    def test_make_public_route_uses_personal_folder_and_preserves_history(self):
+        from app.api.projects import remove_project_palette
+        project = self.project()
+        project_folder = Content.create_folder(project['id'], self.owner.id, FolderCreate(name='ProjectFolder'), self.session)
+        palette = self.create_palette(project['id'], project_folder.id)
+        original, _ = PaletteService.get_latest_palette_snapshot(palette.id, self.session)
+        branch, _ = PaletteService.save_palette(palette.id, PaletteSnapshotSave(
+            parent_snapshot_id=original.id, create_branch=True, branch_title='Experiment',
+            palette_colors=[PaletteColorSave(hex='112233', label='Branch')]), self.owner.id, self.session)
+        parent = FolderService.create_folder(FolderCreate(name='Personal'), self.owner.id, self.session)
+        destination = FolderService.create_folder(FolderCreate(name='Nested', parent_folder_id=parent.id), self.owner.id, self.session)
+        # A same-name palette at root must not conflict with the selected nested folder.
+        self.create_palette()
+        moved = remove_project_palette(project['id'], palette.id, self.session, self.owner, folder_id=destination.id)
+        self.assertEqual(moved.id, palette.id)
+        self.assertIsNone(moved.project_id)
+        self.assertEqual(moved.folder_id, destination.id)
+        self.assertEqual(PaletteService._get_folder_path(moved.folder_id, self.session), ['Personal', 'Nested'])
+        self.assertIsNotNone(self.session.get(Palette_Snapshot, original.id))
+        self.assertEqual(self.session.get(Palette_Snapshot, branch.id).parent_snapshot_id, original.id)
+        self.assertEqual(self.session.get(Palette_Branch, branch.branch_id).palette_id, moved.id)
+        _, colors = PaletteService.get_latest_palette_snapshot(moved.id, self.session, branch_id=branch.branch_id)
+        self.assertEqual([(color.hex, color.label) for color in colors], [('112233', 'Branch')])
+
+    def test_make_public_rejects_foreign_or_project_folders_without_changes(self):
+        from app.api.projects import remove_project_palette
+        project = self.project()
+        palette = self.create_palette(project['id'])
+        foreign = FolderService.create_folder(FolderCreate(name='Foreign'), self.other.id, self.session)
+        project_folder = Content.create_folder(project['id'], self.owner.id, FolderCreate(name='ProjectFolder'), self.session)
+        for folder_id, status in ((foreign.id, 403), (project_folder.id, 400), (999999, 400)):
+            with self.subTest(folder_id=folder_id):
+                self.assert_status(status, remove_project_palette, project['id'], palette.id, self.session,
+                                   self.owner, 'make_public', folder_id)
+                self.assertEqual(palette.project_id, project['id'])
+                self.assertIsNone(palette.folder_id)
+
+    def test_make_public_rejects_duplicate_in_chosen_folder_without_changes(self):
+        from app.api.projects import remove_project_palette
+        project = self.project()
+        source_folder = Content.create_folder(project['id'], self.owner.id, FolderCreate(name='Source'), self.session)
+        palette = self.create_palette(project['id'], source_folder.id)
+        destination = FolderService.create_folder(FolderCreate(name='Destination'), self.owner.id, self.session)
+        self.create_palette(folder=destination.id)
+        self.assert_status(400, remove_project_palette, project['id'], palette.id, self.session, self.owner,
+                           'make_public', destination.id)
+        self.assertEqual((palette.project_id, palette.folder_id, palette.title), (project['id'], source_folder.id, 'Palette'))
 
     def test_remove_project_palette_checks_strategy_and_permissions(self):
         project = self.project()
