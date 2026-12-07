@@ -1,3 +1,6 @@
+import smtplib
+import socket
+
 from fastapi import HTTPException, status
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
@@ -17,19 +20,38 @@ class UserController:
     def create_user_control(userSchema: UserCreate, session: SessionDep):
         try:
             created_user = UserService.create_user(userSchema, session)
-            sent = AuthService.send_verification_email(
-                created_user,
-                session,
-                userSchema.verify_type,
-            )
+            try:
+                sent = AuthService.send_verification_email(
+                    created_user,
+                    session,
+                    userSchema.verify_type,
+                )
+            except (OSError, socket.gaierror, smtplib.SMTPException) as mail_exc:
+                session.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Could not deliver the verification email. Check that the address is valid.",
+                ) from mail_exc
+
             if not sent:
-                raise RuntimeError("Could not send verification email. Check SMTP configuration.")
+                session.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Could not send verification email. Check SMTP configuration.",
+                )
+
+            session.commit()
+            session.refresh(created_user)
             return UserCreateResponse(
                 **created_user.model_dump(),
                 response="User created succesfully !",
             )
 
+        except HTTPException:
+            raise
+
         except ValidationError as e:
+            session.rollback()
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e)
             )

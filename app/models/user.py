@@ -11,7 +11,8 @@ class User(SQLModel, table=True):
     firstname: str | None = Field(default=None, nullable=True)
     lastname: str | None = Field(default=None, nullable=True)
     profile_color: str = Field(default_factory=lambda: token_hex(3).upper(), max_length=6, nullable=False)
-    password: str = Field(default=None)
+    password: str | None = Field(default=None, nullable=True)
+    google_sub: str | None = Field(default=None, index=True, unique=True, nullable=True, max_length=64)
     birthdate: datetime | None = Field(default=None, nullable=True)
     is_email_verified: bool = Field(default=False, nullable=False)
     email_verified_at: datetime | None = Field(
@@ -21,6 +22,12 @@ class User(SQLModel, table=True):
     )
     email_verify_code_hash: str | None = Field(default=None, nullable=True, max_length=128)
     email_verify_code_expires_at: datetime | None = Field(
+        sa_type=TIMESTAMP(timezone=True),
+        default=None,
+        nullable=True,
+    )
+    password_reset_code_hash: str | None = Field(default=None, nullable=True, max_length=128)
+    password_reset_code_expires_at: datetime | None = Field(
         sa_type=TIMESTAMP(timezone=True),
         default=None,
         nullable=True,

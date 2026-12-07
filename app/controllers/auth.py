@@ -1,11 +1,17 @@
+import smtplib
+import socket
+
 from fastapi import HTTPException, status
 from pydantic import ValidationError
 from sqlalchemy.exc import NoResultFound
 import jwt
 from app.schemas.auth import (
+    GoogleAuthRequest,
     Login,
     LoginResponse,
     MessageResponse,
+    PasswordResetCodeConfirm,
+    PasswordResetCodeRequest,
     PasswordResetConfirm,
     PasswordResetRequest,
     VerifyEmailCodeRequest,
@@ -14,6 +20,7 @@ from app.schemas.auth import (
 from app.core.database import SessionDep
 
 from app.services.auth import AuthService
+from app.services.google_sso import GoogleSSOService
 
 
 class AuthController:
@@ -40,6 +47,37 @@ class AuthController:
                 detail=str(e),
             )
 
+        except Exception as e:
+            session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="An unexpected error occurred. " + str(e),
+            )
+
+    @staticmethod
+    def google_auth_control(payload: GoogleAuthRequest, session: SessionDep) -> LoginResponse:
+        try:
+            return GoogleSSOService.authenticate(payload.id_token, session)
+        except jwt.exceptions.ExpiredSignatureError:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Google ID token has expired",
+            )
+        except jwt.exceptions.InvalidTokenError:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid Google ID token",
+            )
+        except ValueError as e:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(e),
+            )
+        except RuntimeError as e:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(e),
+            )
         except Exception as e:
             session.rollback()
             raise HTTPException(
@@ -152,6 +190,67 @@ class AuthController:
                 response=(
                     "If this email exists, a password reset link has been sent."
                 )
+            )
+        except Exception as e:
+            session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="An unexpected error occurred. " + str(e),
+            )
+
+    @staticmethod
+    def request_password_reset_code_control(
+        payload: PasswordResetCodeRequest,
+        session: SessionDep,
+    ) -> MessageResponse:
+        try:
+            sent = AuthService.request_password_reset_code(payload.email, session)
+        except (OSError, socket.gaierror, smtplib.SMTPException) as mail_exc:
+            session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Could not deliver the reset email. Check that the address is valid.",
+            ) from mail_exc
+        except Exception as e:
+            session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="An unexpected error occurred. " + str(e),
+            )
+
+        if not sent:
+            session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Could not send reset email. Check SMTP configuration.",
+            )
+
+        session.commit()
+        return MessageResponse(
+            response="If this email exists, a password reset code has been sent."
+        )
+
+    @staticmethod
+    def confirm_password_reset_code_control(
+        payload: PasswordResetCodeConfirm,
+        session: SessionDep,
+    ) -> LoginResponse:
+        try:
+            user = AuthService.reset_password_with_code(
+                payload.email, payload.code, payload.password, session,
+            )
+            access_token = AuthService.create_access_token_for_user(user)
+            return LoginResponse(
+                access_token=access_token,
+                username=user.username,
+                firstname=user.firstname,
+                lastname=user.lastname,
+                email=user.email,
+            )
+        except ValueError as e:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(e),
             )
         except Exception as e:
             session.rollback()

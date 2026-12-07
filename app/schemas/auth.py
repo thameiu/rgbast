@@ -24,6 +24,16 @@ class PasswordResetConfirm(SQLModel):
     password: str
 
 
+class PasswordResetCodeRequest(SQLModel):
+    email: EmailStr
+
+
+class PasswordResetCodeConfirm(SQLModel):
+    email: EmailStr
+    code: str
+    password: str
+
+
 class MessageResponse(SQLModel):
     response: str
 
@@ -35,3 +45,7 @@ class VerifyEmailCodeRequest(SQLModel):
 
 class VerifyEmailResendRequest(SQLModel):
     identifier: str
+
+
+class GoogleAuthRequest(SQLModel):
+    id_token: str

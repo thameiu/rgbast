@@ -8,9 +8,12 @@ from fastapi.responses import RedirectResponse
 from app.controllers.auth import AuthController
 from app.core.database import SessionDep
 from app.schemas.auth import (
+    GoogleAuthRequest,
     Login,
     LoginResponse,
     MessageResponse,
+    PasswordResetCodeConfirm,
+    PasswordResetCodeRequest,
     PasswordResetConfirm,
     PasswordResetRequest,
     VerifyEmailCodeRequest,
@@ -25,6 +28,11 @@ security = HTTPBearer()
 @router.post("/login", response_model=LoginResponse, status_code=200)
 def login_handler(login: Login, session: SessionDep):
     return AuthController.login_control(login, session)
+
+
+@router.post("/auth/google", response_model=LoginResponse, status_code=200)
+def google_auth_handler(payload: GoogleAuthRequest, session: SessionDep):
+    return AuthController.google_auth_control(payload, session)
 
 
 @router.post("/check-auth", response_model=UserMeResponse, status_code=200)
@@ -82,3 +90,21 @@ def password_reset_request_handler(payload: PasswordResetRequest, session: Sessi
 )
 def password_reset_confirm_handler(payload: PasswordResetConfirm, session: SessionDep):
     return AuthController.confirm_password_reset_control(payload, session)
+
+
+@router.post(
+    "/password-reset/request-code",
+    response_model=MessageResponse,
+    status_code=200,
+)
+def password_reset_request_code_handler(payload: PasswordResetCodeRequest, session: SessionDep):
+    return AuthController.request_password_reset_code_control(payload, session)
+
+
+@router.post(
+    "/password-reset/confirm-code",
+    response_model=LoginResponse,
+    status_code=200,
+)
+def password_reset_confirm_code_handler(payload: PasswordResetCodeConfirm, session: SessionDep):
+    return AuthController.confirm_password_reset_code_control(payload, session)

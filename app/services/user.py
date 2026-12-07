@@ -14,13 +14,20 @@ from app.services.colleague import ColleagueService
 
 class UserService:
     def create_user(userSchema: UserCreate, session: SessionDep):
+        """Stage a new user row in the session without committing.
+
+        The caller is responsible for committing after any side-effect that must
+        succeed before the row is persisted (e.g. sending a verification email).
+        If that side-effect fails, a plain ``session.rollback()`` discards the
+        pending insert and no username/email is reserved.
+        """
         newUser = User(**userSchema.model_dump(exclude={"verify_type"}))
 
         hasher = PasswordHash.recommended()
         newUser.password = hasher.hash(newUser.password)
 
         session.add(newUser)
-        session.commit()
+        session.flush()
         session.refresh(newUser)
         return newUser
 
